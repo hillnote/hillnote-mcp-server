@@ -1,13 +1,182 @@
 import fs from 'fs/promises';
 import path from 'path';
+import os from 'os';
+import crypto from 'crypto';
 import matter from 'gray-matter';
 import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
-import { getDocumentPath, resolveWorkspace } from '../utils/helpers.js';
+import { getDocumentPath, resolveWorkspace, isEncryptedContent, encryptedEditMessage } from '../utils/helpers.js';
+
+// A `---` … `---` block at the very top of a file (the properties block).
+const LEADING_FRONTMATTER_RE = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
+
+/**
+ * Machine-managed document types whose body is a JSON block the app owns.
+ * Raw text edits corrupt them — they must go through their dedicated tools.
+ * Checked on BOTH the id the model passed and the path the registry resolved
+ * it to (a registry id says nothing about the extension).
+ */
+const PROTECTED_DOCUMENT_TYPES = [
+  {
+    suffix: '.moodboard.md',
+    message: 'Cannot directly edit moodboard files. Use add_moodboard_items to add items, update_moodboard_items to change them in place, remove_moodboard_items to remove them, or clear_moodboard to start fresh. Call get_moodboard_guide for help.'
+  },
+  {
+    suffix: '.canvas.md',
+    message: 'Cannot edit canvas files through MCP: a canvas holds Excalidraw JSON that text edits would corrupt. Edit canvases in the Hillnote app.'
+  }
+];
+
+// --- concurrent-writer safety -------------------------------------------------
+// Several agents (each with its own MCP server process) plus the Hillnote editor
+// can be editing the same document. Every content tool is read → modify → write,
+// so without a check the slower writer silently erases the faster one's edit.
+// commitAtomic re-reads right before the rename and refuses to write over a
+// file that moved since this operation read it; withChangeRetry then re-runs the
+// whole operation against the fresh content.
+class DocumentChangedError extends McpError {
+  constructor() {
+    super(
+      ErrorCode.InvalidRequest,
+      'The document was changed by another writer while this edit was being applied. Re-read the document and retry the edit.'
+    );
+    this.documentChanged = true;
+  }
+}
+
+async function commitAtomic(docPath, originalContent, newContent) {
+  // pid + random: Date.now() alone collides when two server processes write
+  // the same document in the same millisecond.
+  const tempPath = `${docPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    await fs.writeFile(tempPath, newContent, 'utf-8');
+    const current = await fs.readFile(docPath, 'utf-8');
+    if (current !== originalContent) throw new DocumentChangedError();
+    await fs.rename(tempPath, docPath);
+  } catch (writeError) {
+    // Clean up temp file if it exists
+    try {
+      await fs.unlink(tempPath);
+    } catch {}
+    if (writeError instanceof McpError) throw writeError;
+    throw new McpError(ErrorCode.InternalError, `Failed to write file: ${writeError.message}`);
+  }
+}
+
+// Serialize MCP edits to one document. The compare-in-commitAtomic alone is
+// not enough: two edits that both read, both pass the compare, then both
+// rename still lose one. So each edit holds a per-document lock for its whole
+// read → modify → write:
+//   - in-process: a promise chain per path (parallel tool calls, one server)
+//   - cross-process: an O_EXCL lockfile (one MCP server process per agent)
+// The lockfile lives in the OS temp dir, keyed by the document's path hash, so
+// nothing appears in the workspace (no sync noise, no watcher events). It fails
+// OPEN: a stale or unobtainable lock never blocks an edit — commitAtomic still
+// guards against writers that don't take the lock (the editor, CLI file tools).
+const docLockChains = new Map(); // docPath -> tail promise
+const LOCK_STALE_MS = 10000;
+const LOCK_WAIT_MS = 5000;
+
+async function acquireLockFile(docPath) {
+  const lockPath = path.join(
+    os.tmpdir(),
+    `hillnote-doc-${crypto.createHash('sha1').update(docPath).digest('hex')}.lock`
+  );
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  while (Date.now() < deadline) {
+    try {
+      const handle = await fs.open(lockPath, 'wx');
+      await handle.close();
+      return lockPath;
+    } catch (err) {
+      if (err.code !== 'EEXIST') return null; // can't lock here — fail open
+      try {
+        const stat = await fs.stat(lockPath);
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) await fs.unlink(lockPath); // holder died
+      } catch {}
+      await new Promise((resolve) => setTimeout(resolve, 15 + Math.random() * 25));
+    }
+  }
+  return null; // waited long enough — fail open
+}
+
+// Exported for html-tool.js, which serializes tool.meta.json read-modify-writes
+// per tool folder with the same two-level lock (its keys are prefixed, so they
+// never collide with a document's).
+export async function withDocumentLock(docPath, operation) {
+  const previous = docLockChains.get(docPath) || Promise.resolve();
+  let release;
+  const tail = new Promise((resolve) => { release = resolve; });
+  const chained = previous.then(() => tail);
+  docLockChains.set(docPath, chained);
+  await previous;
+  let lockPath = null;
+  try {
+    lockPath = await acquireLockFile(docPath);
+    return await operation();
+  } finally {
+    if (lockPath) {
+      try { await fs.unlink(lockPath); } catch {}
+    }
+    release();
+    if (docLockChains.get(docPath) === chained) docLockChains.delete(docPath);
+  }
+}
+
+// Re-run `operation` when another writer got in first. Only for edits that
+// locate their target by CONTENT (search text, anchors, expected lines): those
+// re-resolve correctly against the fresh document. A bare numeric offset would
+// land somewhere else after a concurrent edit, so it is surfaced instead.
+async function withChangeRetry(operation, { retryable = true } = {}) {
+  const MAX_ATTEMPTS = 4;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!error?.documentChanged || !retryable || attempt >= MAX_ATTEMPTS) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25 * attempt + Math.random() * 25));
+    }
+  }
+}
+
+// Lock the document, then run the edit (with change-retry) under that lock.
+// Path resolution failures are left to the operation itself, which reports
+// them with the full "available documents" help.
+async function lockedEdit(workspaceIdOrPath, documentId, operation, retryOptions) {
+  let docPath = null;
+  try {
+    const workspace = await resolveWorkspace(workspaceIdOrPath);
+    docPath = await getDocumentPath(workspace.path, documentId);
+  } catch {}
+  const run = () => withChangeRetry(operation, retryOptions);
+  return docPath ? withDocumentLock(docPath, run) : run();
+}
+
+function assertEditableDocument(documentId, docPath) {
+  const candidates = [documentId, docPath]
+    .filter(v => typeof v === 'string')
+    .map(v => v.toLowerCase());
+  for (const { suffix, message } of PROTECTED_DOCUMENT_TYPES) {
+    if (candidates.some(c => c.endsWith(suffix))) {
+      throw new McpError(ErrorCode.InvalidParams, message);
+    }
+  }
+}
 
 /**
  * Insert content at specific position in document with optional position validation
  */
 export async function insertContent(workspaceIdOrPath, documentId, position, text, expectedLineBefore = null) {
+  // A numeric offset with no expected-line check can't be re-resolved safely.
+  const retryable = typeof position !== 'number' || expectedLineBefore != null;
+  return lockedEdit(
+    workspaceIdOrPath,
+    documentId,
+    () => insertContentOnce(workspaceIdOrPath, documentId, position, text, expectedLineBefore),
+    { retryable }
+  );
+}
+
+async function insertContentOnce(workspaceIdOrPath, documentId, position, text, expectedLineBefore = null) {
   try {
     // Input validation
     if (!workspaceIdOrPath) {
@@ -37,7 +206,9 @@ export async function insertContent(workspaceIdOrPath, documentId, position, tex
     }
     
     const workspace = await resolveWorkspace(workspaceIdOrPath);
+    assertEditableDocument(documentId);
     const docPath = await getDocumentPath(workspace.path, documentId);
+    assertEditableDocument(documentId, docPath);
     
     // Check file size before reading (limit to 10MB to prevent memory issues)
     const stats = await fs.stat(docPath);
@@ -50,6 +221,10 @@ export async function insertContent(workspaceIdOrPath, documentId, position, tex
     }
     
     const content = await fs.readFile(docPath, 'utf-8');
+    // Password-protected: any edit would break the encryption.
+    if (isEncryptedContent(content)) {
+      throw new McpError(ErrorCode.InvalidRequest, encryptedEditMessage(documentId));
+    }
     const lines = content.split('\n');
     
     // Determine actual insertion position
@@ -57,8 +232,12 @@ export async function insertContent(workspaceIdOrPath, documentId, position, tex
     let insertionLine = -1;
     
     if (position === 'start') {
-      actualPosition = 0;
-      insertionLine = 0;
+      // "Start" means the start of the BODY. Text placed above a leading
+      // `---` frontmatter block stops it being frontmatter at all — a slide
+      // deck loses `type: slides`, a database row loses every property.
+      const frontmatter = LEADING_FRONTMATTER_RE.exec(content);
+      actualPosition = frontmatter ? frontmatter[0].length : 0;
+      insertionLine = frontmatter ? frontmatter[0].split('\n').length - 1 : 0;
     } else if (position === 'end' || position === null || position === undefined) {
       // Default to 'end' if position is null/undefined
       actualPosition = content.length;
@@ -127,7 +306,13 @@ export async function insertContent(workspaceIdOrPath, documentId, position, tex
     // Insert text at position
     let newContent;
     if (position === 'start') {
-      newContent = text + '\n\n' + content;
+      if (actualPosition > 0) {
+        const head = content.slice(0, actualPosition);
+        const rest = content.slice(actualPosition).replace(/^(?:[ \t]*\r?\n)+/, '');
+        newContent = `${head}${head.endsWith('\n') ? '' : '\n'}\n${text}\n\n${rest}`;
+      } else {
+        newContent = text + '\n\n' + content;
+      }
     } else if (position === 'end' || position === null || position === undefined) {
       newContent = content + '\n\n' + text;
     } else if (typeof position === 'number') {
@@ -194,18 +379,8 @@ export async function insertContent(workspaceIdOrPath, documentId, position, tex
     const contextBefore = lines.slice(Math.max(0, insertionLine - 3), insertionLine).join('\n');
     const contextAfter = newLines.slice(insertedEndLine, Math.min(newLines.length, insertedEndLine + 3)).join('\n');
     
-    // Write atomically using a temporary file to prevent corruption
-    const tempPath = docPath + '.tmp.' + Date.now();
-    try {
-      await fs.writeFile(tempPath, newContent, 'utf-8');
-      await fs.rename(tempPath, docPath);
-    } catch (writeError) {
-      // Clean up temp file if it exists
-      try {
-        await fs.unlink(tempPath);
-      } catch {}
-      throw new McpError(ErrorCode.InternalError, `Failed to write file: ${writeError.message}`);
-    }
+    // Atomic write that refuses to overwrite a concurrent writer's edit
+    await commitAtomic(docPath, content, newContent);
     
     return {
       success: true,
@@ -255,6 +430,12 @@ export async function insertContent(workspaceIdOrPath, documentId, position, tex
  * Delete content from document between positions with safety check
  */
 export async function deleteContent(workspaceIdOrPath, documentId, startPos, endPos, expectedContent = null) {
+  // Safe to retry: expectedContent is mandatory and re-validated each attempt.
+  return lockedEdit(workspaceIdOrPath, documentId,
+    () => deleteContentOnce(workspaceIdOrPath, documentId, startPos, endPos, expectedContent));
+}
+
+async function deleteContentOnce(workspaceIdOrPath, documentId, startPos, endPos, expectedContent = null) {
   try {
     // Input validation
     if (!workspaceIdOrPath) {
@@ -263,9 +444,16 @@ export async function deleteContent(workspaceIdOrPath, documentId, startPos, end
     if (!documentId) {
       throw new McpError(ErrorCode.InvalidParams, 'Document ID is required');
     }
-    
+    // Blind positional deletes are blocked — positions drift as documents
+    // change, so the caller must state what they expect to delete.
+    if (typeof expectedContent !== 'string' || expectedContent.length === 0) {
+      throw new McpError(ErrorCode.InvalidParams, 'expectedContent is required: pass the exact text you expect to delete at these positions (read_document first). Nothing was deleted.');
+    }
+
     const workspace = await resolveWorkspace(workspaceIdOrPath);
+    assertEditableDocument(documentId);
     const docPath = await getDocumentPath(workspace.path, documentId);
+    assertEditableDocument(documentId, docPath);
     
     // Check file size before reading
     const stats = await fs.stat(docPath);
@@ -278,6 +466,10 @@ export async function deleteContent(workspaceIdOrPath, documentId, startPos, end
     }
     
     const content = await fs.readFile(docPath, 'utf-8');
+    // Password-protected: any edit would break the encryption.
+    if (isEncryptedContent(content)) {
+      throw new McpError(ErrorCode.InvalidRequest, encryptedEditMessage(documentId));
+    }
     
     // Validate positions
     if (startPos < 0 || endPos > content.length || startPos >= endPos) {
@@ -331,18 +523,8 @@ export async function deleteContent(workspaceIdOrPath, documentId, startPos, end
     // Delete content between positions
     const newContent = content.slice(0, startPos) + content.slice(endPos);
     
-    // Write atomically using a temporary file
-    const tempPath = docPath + '.tmp.' + Date.now();
-    try {
-      await fs.writeFile(tempPath, newContent, 'utf-8');
-      await fs.rename(tempPath, docPath);
-    } catch (writeError) {
-      // Clean up temp file if it exists
-      try {
-        await fs.unlink(tempPath);
-      } catch {}
-      throw new McpError(ErrorCode.InternalError, `Failed to write file: ${writeError.message}`);
-    }
+    // Atomic write that refuses to overwrite a concurrent writer's edit
+    await commitAtomic(docPath, content, newContent);
     
     return {
       success: true,
@@ -365,6 +547,11 @@ export async function deleteContent(workspaceIdOrPath, documentId, startPos, end
  * Replace content in document with advanced error handling and suggestions
  */
 export async function replaceContent(workspaceIdOrPath, documentId, searchText, replaceText, all = false) {
+  return lockedEdit(workspaceIdOrPath, documentId,
+    () => replaceContentOnce(workspaceIdOrPath, documentId, searchText, replaceText, all));
+}
+
+async function replaceContentOnce(workspaceIdOrPath, documentId, searchText, replaceText, all = false) {
   try {
     // Input validation
     if (!workspaceIdOrPath) {
@@ -381,7 +568,9 @@ export async function replaceContent(workspaceIdOrPath, documentId, searchText, 
     }
     
     const workspace = await resolveWorkspace(workspaceIdOrPath);
+    assertEditableDocument(documentId);
     const docPath = await getDocumentPath(workspace.path, documentId);
+    assertEditableDocument(documentId, docPath);
     
     // Check file size before reading
     const stats = await fs.stat(docPath);
@@ -394,6 +583,10 @@ export async function replaceContent(workspaceIdOrPath, documentId, searchText, 
     }
     
     const content = await fs.readFile(docPath, 'utf-8');
+    // Password-protected: any edit would break the encryption.
+    if (isEncryptedContent(content)) {
+      throw new McpError(ErrorCode.InvalidRequest, encryptedEditMessage(documentId));
+    }
     
     // Check if the search text exists in the document
     if (!content.includes(searchText)) {
@@ -488,15 +681,17 @@ export async function replaceContent(workspaceIdOrPath, documentId, searchText, 
       searchPos = index + 1;
     }
     
-    // Replace content
+    // Replace content by literal splice — String.replace/replaceAll interpret
+    // $-patterns ($&, $1, $`, $') in replaceText, corrupting document content.
     let newContent;
     let replacedCount;
-    
+
     if (all) {
-      newContent = content.replaceAll(searchText, replaceText);
+      newContent = content.split(searchText).join(replaceText);
       replacedCount = occurrences.length;
     } else {
-      newContent = content.replace(searchText, replaceText);
+      const at = content.indexOf(searchText);
+      newContent = content.slice(0, at) + replaceText + content.slice(at + searchText.length);
       replacedCount = 1;
     }
     
@@ -519,18 +714,8 @@ export async function replaceContent(workspaceIdOrPath, documentId, searchText, 
       newLength: replaceText.length
     }));
     
-    // Write atomically using a temporary file
-    const tempPath = docPath + '.tmp.' + Date.now();
-    try {
-      await fs.writeFile(tempPath, newContent, 'utf-8');
-      await fs.rename(tempPath, docPath);
-    } catch (writeError) {
-      // Clean up temp file if it exists
-      try {
-        await fs.unlink(tempPath);
-      } catch {}
-      throw new McpError(ErrorCode.InternalError, `Failed to write file: ${writeError.message}`);
-    }
+    // Atomic write that refuses to overwrite a concurrent writer's edit
+    await commitAtomic(docPath, content, newContent);
     
     return {
       success: true,

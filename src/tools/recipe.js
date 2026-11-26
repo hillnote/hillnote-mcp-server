@@ -5,6 +5,16 @@
 
 import { promises as fs } from 'fs';
 import path from 'path';
+import { resolveInsideWorkspace, readFileCapped, isEncryptedContent } from '../utils/helpers.js';
+
+// A recipe document as get_recipe_documents returns it. A password-protected
+// one is reported, never its encrypted envelope.
+function recipeDocEntry(docPath, content) {
+  if (isEncryptedContent(content)) {
+    return { path: docPath, content: null, exists: true, encrypted: true, note: 'Password-protected: only the Hillnote app can open it, with the password.' };
+  }
+  return { path: docPath, content, exists: true };
+}
 
 /**
  * Recipe tool definitions for MCP
@@ -169,14 +179,15 @@ async function loadRecipes(workspacePath) {
     return data;
   } catch (error) {
     if (error.code === 'ENOENT') {
-      // File doesn't exist, create default structure
+      // No recipes yet. Return the default structure WITHOUT writing it: a
+      // read (list_recipes, get_recipe) must not create a file in the user's
+      // workspace. The first create_recipe saves it.
       const defaultData = {
         "_instructions_for_ai": "This file contains custom instructions that override default behavior for specific user requests. When a user's request matches any 'when_user_asks_about' description, follow the corresponding instructions and reference the specified documents.",
         "overrides": [],
         "matching_notes": "Use flexible matching - if the user's request contains key concepts from 'when_user_asks_about', apply the override. Multiple matches should use the most specific override."
       };
       
-      await fs.writeFile(recipesPath, JSON.stringify(defaultData, null, 2));
       return defaultData;
     }
     throw error;
@@ -340,16 +351,13 @@ export const recipeHandlers = {
         optional: []
       };
       
-      // Load required documents
+      // Load required documents. docPaths come from stored recipe data, which
+      // a model can author — confine each to the workspace and cap its size.
       for (const docPath of recipe.required_documents || []) {
         try {
-          const fullPath = path.join(workspacePath, docPath);
-          const content = await fs.readFile(fullPath, 'utf-8');
-          documents.required.push({
-            path: docPath,
-            content,
-            exists: true
-          });
+          const fullPath = resolveInsideWorkspace(workspacePath, docPath, 'document path');
+          const content = await readFileCapped(fullPath);
+          documents.required.push(recipeDocEntry(docPath, content));
         } catch (error) {
           documents.required.push({
             path: docPath,
@@ -359,18 +367,14 @@ export const recipeHandlers = {
           });
         }
       }
-      
+
       // Load optional documents if requested
       if (includeOptional) {
         for (const docPath of recipe.optional_documents || []) {
           try {
-            const fullPath = path.join(workspacePath, docPath);
-            const content = await fs.readFile(fullPath, 'utf-8');
-            documents.optional.push({
-              path: docPath,
-              content,
-              exists: true
-            });
+            const fullPath = resolveInsideWorkspace(workspacePath, docPath, 'document path');
+            const content = await readFileCapped(fullPath);
+            documents.optional.push(recipeDocEntry(docPath, content));
           } catch (error) {
             documents.optional.push({
               path: docPath,
