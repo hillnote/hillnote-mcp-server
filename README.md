@@ -976,6 +976,14 @@ clear_moodboard({ workspace: "workspace-name", moodboardPath: "documents/brand-i
 
 ### 🛠️ HTML Tool Management
 
+#### `get_html_tool_guide`
+Get the authoring guide for HTML tools: the injected design system (tokens and classes to use instead of base CSS), component recipes, data persistence (`hillnote.sheet`, `hillnote.settings`), the single-file rule and the edit workflow. Call it before building or substantially editing a tool.
+
+```javascript
+// No input required
+// Returns: { success: true, guide: "..." }
+```
+
 #### `add_html_tool`
 Create an interactive HTML tool in the workspace.
 
@@ -1131,6 +1139,100 @@ Find and replace text in an HTML tool file.
 //   replaceText: "<title>New Title</title>"
 // }
 // Returns: { success: true, filePath: "..." }
+```
+
+### 📚 Libraries & Playbooks
+
+Libraries are collections of long documents (books, manuals, standards, reports) split into searchable, citeable sections. Read them a section at a time with these tools; `read_document` would load the whole book. Libraries are created and imported in the Hillnote app. Cloud libraries connected to a workspace are listed too: they are read-only and answered by Hillnote Cloud through the running app.
+
+#### `list_libraries`
+List a workspace's libraries with their volumes and counts.
+
+```javascript
+// Input: { workspace: "workspace-name", query: "optional title filter", limit: 50, offset: 0 }
+// Returns: { libraries: [{ ..., volumes: [...] }], count, total, offset, hasMore }
+```
+
+#### `get_library_map`
+A compact map of what a library or volume contains: every section with its page range and AI summary, capped to fit in a prompt. Use it to pick what to read, answer structural questions, or check whether a topic is covered at all.
+
+```javascript
+// Input: { workspace: "workspace-name", library: "Handbook", volume: "optional", depth: 2, maxChars: 4000 }
+// Returns: the rendered map, plus { libraries: [{ id, title }], volumes: [{ title, sections }], depth }
+```
+
+#### `get_library_outline`
+Without `volume`: the library and every volume with its top-level chapters. With `volume`: that volume's paginated outline tree (section ids, titles, levels, page ranges, word counts).
+
+```javascript
+// Input: { workspace: "workspace-name", library: "Handbook", volume: "vol-…", parent: "s-…", depth: 2, includeSummaries: false, offset: 0, limit: 100 }
+// Returns: { library, volume, parent, depth, nodes: [...], count, total, offset, hasMore }
+```
+
+#### `search_library`
+Search sections (and figures) by keyword, or semantically when the library has embeddings. Hits come with snippets, section ids and ready-to-paste citations.
+
+```javascript
+// Input: {
+//   workspace: "workspace-name",
+//   query: "\"notice period\"",
+//   library: "Handbook",            // optional scope
+//   volume: "optional",
+//   mode: "keyword",                // keyword | semantic | hybrid (falls back to keyword)
+//   kinds: ["section"],             // section | figure
+//   limit: 20, offset: 0, snippetChars: 240
+// }
+// Returns: { query, mode, scope, results: [...], count, total, offset, hasMore }
+```
+
+#### `get_library_section`
+Read one section: its body (paged with `offset` / `maxChars`), page breaks, and a citation to paste. `include` adds `summary`, `children`, `neighbors` or `figures`.
+
+```javascript
+// Input: { workspace: "workspace-name", section: "s-4f2a9c", include: ["body", "neighbors", "pages"], maxChars: 6000, offset: 0, inlinePageMarkers: false }
+// Returns: { library, volume, section, body, bodyRange: { offset, end, total }, hasMore, pageBreaks, pageRange, citation, neighbors? }
+```
+
+A **playbook** is the user's saved answer to "when someone asks this kind of question, read these sources and answer this way". Playbooks belong to a library.
+
+#### `list_playbooks`
+List saved playbooks with their title and one-line "when to use". Bodies are not included.
+
+```javascript
+// Input: { workspace: "workspace-name", library: "optional", limit: 200 }
+// Returns: { success: true, playbooks: [{ id, title, when, library, references, tools, path, updated }], count, total }
+```
+
+#### `read_playbook`
+Read one playbook and, by default, the full text of every source it pins. A pinned source that can't be found is reported as missing.
+
+```javascript
+// Input: { workspace: "workspace-name", playbook: "Case summary", library: "optional", resolve: true, maxChars: 24000 }
+// Returns: { success: true, playbook: { id, title, when, body, references, ... }, references: [{ href, title, body, error? }], truncated }
+```
+
+#### `create_playbook`
+Save a repeatable approach as a playbook. Keep `when` narrow and concrete; put the exact sources in `references` as `doc:` links.
+
+```javascript
+// Input: {
+//   workspace: "workspace-name",
+//   library: "Handbook",
+//   title: "Case summary",
+//   when: "A user asks for a summary of a single case.",
+//   instructions: "Markdown: steps and the shape of the output",
+//   references: ["doc:documents/Handbook/…"],
+//   tools: ["search_library"]          // optional
+// }
+// Returns: { success: true, id, title, path, library, created: true }
+```
+
+#### `update_playbook`
+Change fields of an existing playbook. Only the fields you pass change; `references` and `tools` replace the whole list.
+
+```javascript
+// Input: { workspace: "workspace-name", playbook: "Case summary", when: "sharper trigger", references: [...] }
+// Returns: { success: true, id, title, path, updated: ["when", "references"], library }
 ```
 
 ### 🖥️ App Interface Control (requires the running app)
@@ -1386,7 +1488,11 @@ mcp-server/
 │   │   ├── database.js    # Database, row, column, and view management
 │   │   ├── sheet.js       # Sheets (CSV-backed datasets)
 │   │   ├── slides.js      # Slide presentation guides (story + visual)
-│   │   └── moodboard.js   # Moodboards (.moodboard.md) — read/add/update/remove/clear + guide
+│   │   ├── moodboard.js   # Moodboards (.moodboard.md) — draw/read/add/update/remove/clear/render + guide
+│   │   ├── library.js     # Libraries (sections, search, citations) and playbooks
+│   │   ├── trash.js       # Workspace trash (list/restore)
+│   │   ├── automation.js  # Kanban automation and scheduled card moves
+│   │   └── ui.js          # App Interface Control (Agent Bridge)
 │   └── utils/
 │       ├── helpers.js     # Utility functions
 │       ├── sheetSchema.mjs # Sheet CSV format helpers (port of the app's sheetSchema)

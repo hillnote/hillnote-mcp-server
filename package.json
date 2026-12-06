@@ -1,6 +1,7 @@
 {
   "name": "@hillnote/mcp-server",
   "version": "0.19.0",
+  "mcpName": "com.hillnote/mcp",
   "description": "MCP server for Hillnote: drive the running Hillnote app and work in your local workspaces",
   "main": "index.js",
   "type": "module",
