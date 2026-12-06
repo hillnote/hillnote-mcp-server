@@ -9,6 +9,9 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import path from 'path';
 import { promises as fs } from 'fs';
+import { createRequire } from 'module';
+
+const { version } = createRequire(import.meta.url)('./package.json');
 
 // Import all tools and handlers from centralized index
 import { tools, handlers, UI_TOOL_NAMES } from './src/tools/index.js';
@@ -20,7 +23,7 @@ import { noteDocumentActivity } from './src/utils/docActivity.js';
 const server = new Server(
   {
     name: 'hillnote-app',
-    version: '0.19.0',
+    version,
   },
   {
     capabilities: {

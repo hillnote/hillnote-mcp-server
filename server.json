@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.hillnote/mcp",
+  "title": "Hillnote",
+  "description": "Read and edit your Hillnote workspaces. The local server can also drive the running Hillnote app.",
+  "websiteUrl": "https://hillnote.com",
+  "repository": {
+    "url": "https://github.com/hillnote/hillnote-mcp-server",
+    "source": "github"
+  },
+  "version": "0.19.10",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@hillnote/mcp-server",
+      "version": "0.19.10",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://hillnote.com/mcp"
+    }
+  ]
+}
